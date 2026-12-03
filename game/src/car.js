@@ -1,168 +1,186 @@
-// Player car physics: velocity lives in world space and the heading turns
-// underneath it. Steering at speed makes the velocity point sideways to the
-// heading — that sideways component is the slide — and lateral grip bleeds
-// it back toward the heading. The handbrake drops the grip, so the tail
-// steps out and the car lays skid marks and smoke.
-//
-// The wall is the track tube: distance from the centreline past the asphalt
-// edge plus the car's half-width is a scrape — the car is pushed back onto
-// the asphalt, loses the velocity that points into the wall, and reports an
-// impact tier for the juice layer.
+// EMBER APEX — car physics.
+// Arcade bicycle model with a velocity vector: the heading steers, the
+// velocity lags behind it, and lateral grip decides how much slide survives.
+// Fixed timestep only (main.js calls step(1/60)); render interpolates.
+// Dachshund rules applied here: gradual accel + steering inertia (smooth
+// control), a handbrake drift that keeps speed, and a player hitbox
+// slightly smaller than the visual (hidden favour).
 
-import { PLAYER } from './config.js';
-import { nearestIndex, lateralOffset, pointAt } from './track.js';
+import { CAR, TRACK } from './config.js';
 
-/** Fresh car state at a grid slot. */
-export function createCar(slot, track, tuning) {
-  const grid = { x: slot.x, y: slot.y, angle: slot.angle };
-  return {
-    x: grid.x,
-    y: grid.y,
-    angle: grid.angle,
-    // World-space velocity; forward/lateral are derived from it each step.
-    vx: 0,
-    vy: 0,
-    speed: 0,
-    forward: 0,
-    lateral: 0,
-    trackIndex: 0,
-    trackDist: 0,
-    offTrack: false,
-    scraping: false,
-    drifting: false,
-    // Coyote time: a few frames of steering grace after the car leaves the
-    // asphalt, so a clip of the grass does not instantly kill a turn-in.
-    coyote: 0,
-    scrapeTimer: 0,
-    tuning,
-  };
+export class Car {
+  constructor(opts) {
+    this.x = opts.x;
+    this.y = opts.y;
+    this.angle = opts.angle; // heading, radians
+    this.color = opts.color;
+    this.name = opts.name || 'CAR';
+    this.number = opts.number || 1;
+    this.isPlayer = !!opts.isPlayer;
+    this.shape = opts.shape || 'wedge'; // wedge | dart | arrow | brick
+    this.vx = 0;
+    this.vy = 0;
+    this.speed = 0; // forward speed along heading
+    this.drifting = false;
+    this.offTrack = false;
+    this.braking = false;
+    this.steer = 0; // -1..1, smoothed
+    this.steerTarget = 0;
+    this.throttle = 0;
+    this.brake = false;
+    this.handbrake = false;
+    this.wallHit = 0; // 0..1 impact strength this step (render/audio read it)
+    this.progress = 0; // distance along track
+    this.trackIndex = 0;
+    this.lap = 1;
+    this.finished = false;
+    this.finishTime = 0;
+    this.totalProgress = 0; // lap * trackLength + progress
+    this.prevX = this.x;
+    this.prevY = this.y;
+    this.prevAngle = this.angle;
+  }
+
+  // Place the car on the track at a distance, offset laterally, facing along
+  // the centreline. Used for the grid and for staged screenshots.
+  placeOnTrack(track, dist, lateral, speed = 0) {
+    const s = track.pointAt(dist);
+    const nx = -s.ty;
+    const ny = s.tx;
+    this.x = s.x + nx * lateral;
+    this.y = s.y + ny * lateral;
+    this.angle = s.angle;
+    this.prevX = this.x;
+    this.prevY = this.y;
+    this.prevAngle = this.angle;
+    this.speed = speed;
+    this.vx = Math.cos(this.angle) * speed;
+    this.vy = Math.sin(this.angle) * speed;
+    this.progress = ((dist % track.length) + track.length) % track.length;
+    this.trackIndex = track.nearestIndex(this.x, this.y, 0);
+    this.totalProgress = this.progress;
+  }
+
+  step(dt, track) {
+    this.prevX = this.x;
+    this.prevY = this.y;
+    this.prevAngle = this.angle;
+    this.wallHit = 0;
+
+    // Steering: smooth toward the target (inertia, never on/off stiff),
+    // and less effective the faster the car goes.
+    const steerRate = 6.5;
+    this.steer += (this.steerTarget - this.steer) * Math.min(1, steerRate * dt);
+    const spd = Math.hypot(this.vx, this.vy);
+    const steerAuthority = CAR.steerRate * (1 - CAR.steerSpeedFalloff * Math.min(1, spd / CAR.maxSpeed));
+    this.angle += this.steer * steerAuthority * dt * (this.speed >= 0 ? 1 : -1) * (spd > 12 ? 1 : spd / 12);
+
+    // Forward speed along the heading.
+    const fx = Math.cos(this.angle);
+    const fy = Math.sin(this.angle);
+    let fwd = this.vx * fx + this.vy * fy;
+    if (this.throttle > 0) fwd += CAR.accel * this.throttle * dt;
+    if (this.brake) {
+      fwd -= (fwd > 0 ? CAR.brake : CAR.reverseAccel) * dt;
+      if (fwd < -CAR.maxReverse) fwd = -CAR.maxReverse;
+    }
+    if (this.throttle <= 0 && !this.brake) fwd -= fwd * CAR.drag * dt;
+
+    // Lateral velocity: grip pulls it toward the heading; handbrake (or a
+    // hard steer at speed) drops the grip so the tail steps out.
+    const lx = -fy;
+    const ly = fx;
+    let lat = this.vx * lx + this.vy * ly;
+    const wantDrift = this.handbrake && spd > 140;
+    this.drifting = wantDrift || Math.abs(lat) > 130;
+    const grip = this.offTrack ? CAR.offTrackGrip : (wantDrift ? CAR.driftGrip : CAR.grip);
+    lat -= lat * Math.min(1, grip * dt);
+
+    // Off-track: slower top speed, extra drag.
+    const maxFwd = this.offTrack ? CAR.offTrackMax : CAR.maxSpeed;
+    if (fwd > maxFwd) fwd -= (fwd - maxFwd) * Math.min(1, (this.offTrack ? CAR.offTrackDrag : 2.2) * dt);
+
+    this.vx = fx * fwd + lx * lat;
+    this.vy = fy * fwd + ly * lat;
+    this.speed = fwd;
+    this.braking = this.brake || (this.throttle <= 0 && fwd > 60);
+
+    this.x += this.vx * dt;
+    this.y += this.vy * dt;
+
+    // Track limits: distance from the centreline decides off-track and wall.
+    const p = track.progressAt(this.x, this.y, this.trackIndex);
+    this.progress = p.dist;
+    this.trackIndex = p.index;
+    const latOff = track.lateral(this.x, this.y, this.trackIndex);
+    this.offTrack = Math.abs(latOff) > TRACK.halfWidth;
+    const wallAt = TRACK.halfWidth + 10;
+    if (Math.abs(latOff) > wallAt) {
+      // Push back toward the centreline: the push direction is OPPOSITE
+      // the lateral offset (an inverted sign here pushes the car OUT of
+      // the track instead of back in — that bug let cars escape).
+      const s = track.samples[this.trackIndex];
+      const sign = Math.sign(latOff);
+      const px = s.ty * sign;
+      const py = -s.tx * sign;
+      const over = Math.abs(latOff) - wallAt;
+      this.x += px * over;
+      this.y += py * over;
+      // Kill the outward velocity component (outward = -push direction).
+      const vOut = -(this.vx * px + this.vy * py);
+      if (vOut > 0) {
+        this.vx += px * vOut * (1 + CAR.wallBounce);
+        this.vy += py * vOut * (1 + CAR.wallBounce);
+        this.wallHit = Math.min(1, vOut / 320);
+        this.speed *= 0.82;
+      }
+    }
+    // Keep inside the field.
+    this.x = Math.max(24, Math.min(1256, this.x));
+    this.y = Math.max(24, Math.min(696, this.y));
+  }
+
+  // Interpolated render pose between the previous and current step.
+  renderPose(alpha) {
+    return {
+      x: this.prevX + (this.x - this.prevX) * alpha,
+      y: this.prevY + (this.y - this.prevY) * alpha,
+      angle: this.prevAngle + (this.angle - this.prevAngle) * alpha,
+    };
+  }
 }
 
-/**
- * Advance one fixed step. `input` is { throttle, brake, steer, drift } with
- * steer in [-1, 1]. Returns an event bag the race layer turns into juice:
- * { scraped: 0|1|2, driftAmount, offTrack }.
- */
-export function stepCar(car, input, dt, track, events) {
-  const t = car.tuning;
-  const wasOff = car.offTrack;
-  const hx = Math.cos(car.angle);
-  const hy = Math.sin(car.angle);
-
-  // --- longitudinal: throttle and brake push along the heading ---
-  let forward = car.vx * hx + car.vy * hy;
-  if (input.throttle > 0) forward += t.accel * dt;
-  if (input.brake > 0) {
-    if (forward > 8) forward -= t.brake * dt;
-    else forward -= t.accel * 0.55 * dt; // reversing out of a stop
-  }
-  // Rolling drag, so lift-off slows the car.
-  forward -= forward * 0.32 * dt;
-  forward -= Math.sign(forward) * 6 * dt;
-  // Soft top speed: the engine simply stops pulling past it.
-  if (forward > t.topSpeed) forward = t.topSpeed;
-
-  // --- steering: bites with speed, capped by the car's top speed ---
-  const speedFactor = Math.min(1, Math.abs(forward) / 130);
-  const steerRate = input.drift ? t.driftSteerRate : t.steerRate;
-  const dir = forward >= 0 ? 1 : -1;
-  car.angle += input.steer * steerRate * speedFactor * dir * dt;
-
-  // --- rebuild the velocity from the new heading: the old velocity now
-  // has a sideways component, which is the slide. `forward` already carries
-  // this step's throttle/brake, so it is kept, not recomputed. ---
-  const nx = -Math.sin(car.angle);
-  const ny = Math.cos(car.angle);
-  const nhx = Math.cos(car.angle);
-  const nhy = Math.sin(car.angle);
-  let lateral = car.vx * nx + car.vy * ny;
-  // Lateral grip bleeds the slide away; the handbrake loosens the grip.
-  const grip = input.drift ? t.driftGrip : t.grip;
-  lateral *= Math.max(0, 1 - grip * dt);
-  car.drifting = input.drift && Math.abs(forward) > 150 && Math.abs(lateral) > 20;
-
-  car.vx = nhx * forward + nx * lateral;
-  car.vy = nhy * forward + ny * lateral;
-  car.forward = forward;
-  car.lateral = lateral;
-  car.speed = Math.hypot(car.vx, car.vy);
-
-  // --- integrate ---
-  car.x += car.vx * dt;
-  car.y += car.vy * dt;
-
-  // --- track position ---
-  const near = nearestIndex(track, car.x, car.y, car.trackIndex);
-  car.trackIndex = near.index;
-  car.trackDist = near.dist;
-  const off = near.dist > track.halfWidth - 4;
-  car.offTrack = off;
-  if (off) {
-    if (car.coyote <= 0) {
-      // Grass and runoff: heavy drag and a lower top speed.
-      const drag = 1 - 1.6 * dt;
-      car.vx *= drag;
-      car.vy *= drag;
-      forward = car.vx * nhx + car.vy * nhy;
-      if (forward > t.offTrackTop) {
-        const scale = t.offTrackTop / Math.max(1, forward);
-        car.vx *= scale;
-        car.vy *= scale;
+// Circle separation between cars (simple, cheap, keeps the field from
+// overlapping in a battle). Positional + a small speed exchange.
+export function separateCars(cars) {
+  const r = 30;
+  for (let i = 0; i < cars.length; i++) {
+    for (let j = i + 1; j < cars.length; j++) {
+      const a = cars[i];
+      const b = cars[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.01 && d < r) {
+        const push = (r - d) / 2;
+        const nx = dx / d;
+        const ny = dy / d;
+        a.x -= nx * push;
+        a.y -= ny * push;
+        b.x += nx * push;
+        b.y += ny * push;
+        // The faster car loses a little, the slower gains a little: contact
+        // reads as a bump, not a glue.
+        const av = Math.hypot(a.vx, a.vy);
+        const bv = Math.hypot(b.vx, b.vy);
+        if (av > bv + 40) {
+          a.speed *= 0.97;
+          b.speed *= 1.01;
+        } else if (bv > av + 40) {
+          b.speed *= 0.97;
+          a.speed *= 1.01;
+        }
       }
-      car.forward = forward;
-      car.speed = Math.hypot(car.vx, car.vy);
-    }
-    car.coyote = Math.max(0, car.coyote - dt);
-  } else {
-    car.coyote = 0.14;
-  }
-
-  // --- wall scrape: the tube's edge is a soft wall ---
-  const wallAt = track.halfWidth + t.halfLength * 0.55;
-  car.scraping = false;
-  if (near.dist > wallAt) {
-    const p = pointAt(track, near.index);
-    const lat = lateralOffset(track, near.index, car.x, car.y);
-    const wx = -Math.sin(p.angle) * Math.sign(lat);
-    const wy = Math.cos(p.angle) * Math.sign(lat);
-    // Push the car back onto the asphalt edge.
-    const over = near.dist - wallAt;
-    car.x -= wx * over;
-    car.y -= wy * over;
-    // Kill the velocity component that points into the wall, keep the rest.
-    const intoWall = car.vx * wx + car.vy * wy;
-    const impact = Math.abs(intoWall);
-    // Always nudge the heading toward the track tangent while scraping, so
-    // the car slides along the wall instead of grinding into it at a crawl.
-    let diff = p.angle - car.angle;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    car.angle += Math.max(-1, Math.min(1, diff)) * 2.2 * dt;
-    if (impact > 24) {
-      car.vx -= wx * intoWall * 0.55;
-      car.vy -= wy * intoWall * 0.55;
-      car.forward = car.vx * Math.cos(car.angle) + car.vy * Math.sin(car.angle);
-      car.speed = Math.hypot(car.vx, car.vy);
-      car.scraping = true;
-      if (car.scrapeTimer <= 0) {
-        events.scraped = impact > 150 ? 2 : 1;
-        car.scrapeTimer = 0.45;
-      }
-    } else {
-      car.vx -= wx * intoWall * 0.3;
-      car.vy -= wy * intoWall * 0.3;
     }
   }
-  car.scrapeTimer = Math.max(0, car.scrapeTimer - dt);
-
-  if (car.offTrack && !wasOff) events.leftTrack = true;
-  if (!car.offTrack && wasOff) events.backOnTrack = true;
-  if (car.drifting) events.driftAmount = Math.abs(car.lateral);
-  return car;
-}
-
-/** Clamp helper shared by the AI: keep a speed inside its own top speed. */
-export function clampSpeed(car, top) {
-  if (car.forward > top) car.forward = top;
-  if (car.forward < -120) car.forward = -120;
 }

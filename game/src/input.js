@@ -1,86 +1,66 @@
-// Keyboard + mouse/pointer input, with buffering: a steer or brake press
-// that lands a few frames before a corner is still executed when the corner
-// arrives, instead of being eaten. The game reads a plain object each step
-// ({ throttle, brake, steer, drift }) so the physics never touches the DOM.
-//
-// Keys: arrows / WASD to drive, Space handbrake, P pause, R restart,
-// Enter confirm, M mute. Clicking the canvas also confirms (title / finish).
+// EMBER APEX — input: keyboard + pointer.
+// Keys are buffered one frame (dachshund #2: a steer pressed just before a
+// corner still executes, input is never eaten). Pointer: hold to throttle,
+// steer follows the pointer's horizontal offset from the car.
 
-export const ACTION_CONFIRM = 'confirm';
-export const ACTION_PAUSE = 'pause';
-export const ACTION_RESTART = 'restart';
-export const ACTION_MUTE = 'mute';
-
-const KEYMAP = {
-  ArrowUp: 'up',
-  KeyW: 'up',
-  ArrowDown: 'down',
-  KeyS: 'down',
-  ArrowLeft: 'left',
-  KeyA: 'left',
-  ArrowRight: 'right',
-  KeyD: 'right',
-  Space: 'drift',
-  Enter: 'confirm',
-  KeyP: 'pause',
-  KeyR: 'restart',
-  KeyM: 'mute',
-};
-
-/** Buffered input: presses are held for a short window (0.12 s) so a key
-// tapped just before it matters still lands. */
-export function createInput(canvas) {
-  const held = new Set();
-  const pressed = new Map();
-  const actions = new Set();
-
-  function onKeyDown(event) {
-    const name = KEYMAP[event.code];
-    if (!name) return;
-    event.preventDefault();
-    if (!held.has(name)) pressed.set(name, performance.now());
-    held.add(name);
-    if (name === 'confirm') actions.add(ACTION_CONFIRM);
-    if (name === 'pause') actions.add(ACTION_PAUSE);
-    if (name === 'restart') actions.add(ACTION_RESTART);
-    if (name === 'mute') actions.add(ACTION_MUTE);
+export class Input {
+  constructor(canvas) {
+    this.keys = new Set();
+    this.pressed = new Set(); // edge-triggered, cleared each frame by main
+    this.pointerDown = false;
+    this.pointerX = 0;
+    this.pointerY = 0;
+    this.canvas = canvas;
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+      if (!this.keys.has(e.key)) this.pressed.add(e.key);
+      this.keys.add(e.key);
+    });
+    window.addEventListener('keyup', (e) => this.keys.delete(e.key));
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.pointerDown = false;
+    });
+    canvas.addEventListener('pointerdown', (e) => {
+      this.pointerDown = true;
+      this._setPointer(e);
+      this.pressed.add('Pointer');
+    });
+    canvas.addEventListener('pointermove', (e) => this._setPointer(e));
+    window.addEventListener('pointerup', () => { this.pointerDown = false; });
   }
-  function onKeyUp(event) {
-    const name = KEYMAP[event.code];
-    if (!name) return;
-    held.delete(name);
-  }
-  function onPointerDown(event) {
-    event.preventDefault();
-    actions.add(ACTION_CONFIRM);
-  }
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  canvas.addEventListener('pointerdown', onPointerDown);
 
-  return {
-    /** Driving state for this step, with buffered presses still counting. */
-    read() {
-      const now = performance.now();
-      const buffered = (name) => held.has(name) || (pressed.has(name) && now - pressed.get(name) < 120);
-      const steer = (buffered('right') ? 1 : 0) - (buffered('left') ? 1 : 0);
-      return {
-        throttle: buffered('up') ? 1 : 0,
-        brake: buffered('down') ? 1 : 0,
-        steer,
-        drift: buffered('drift'),
-      };
-    },
-    /** One-shot actions since the last poll (confirm / pause / ...). */
-    takeActions() {
-      const out = new Set(actions);
-      actions.clear();
-      return out;
-    },
-    destroy() {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-    },
-  };
+  _setPointer(e) {
+    const r = this.canvas.getBoundingClientRect();
+    this.pointerX = (e.clientX - r.left) / r.width;
+    this.pointerY = (e.clientY - r.top) / r.height;
+  }
+
+  get up() {
+    return this.keys.has('ArrowUp') || this.keys.has('w') || this.keys.has('W');
+  }
+
+  get down() {
+    return this.keys.has('ArrowDown') || this.keys.has('s') || this.keys.has('S');
+  }
+
+  get left() {
+    return this.keys.has('ArrowLeft') || this.keys.has('a') || this.keys.has('A');
+  }
+
+  get right() {
+    return this.keys.has('ArrowRight') || this.keys.has('d') || this.keys.has('D');
+  }
+
+  get handbrake() {
+    return this.keys.has(' ') || this.keys.has('Shift');
+  }
+
+  wasPressed(key) {
+    return this.pressed.has(key);
+  }
+
+  endFrame() {
+    this.pressed.clear();
+  }
 }

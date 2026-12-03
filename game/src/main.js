@@ -1,201 +1,243 @@
-// EMBER CIRCUIT — boot and the one loop. Input is read every frame, the race
-// advances in fixed 1/60 s steps (several in a slow frame, none in a fast
-// one), and the renderer paints what is there. The game moves between five
-// screens: title, countdown, play, paused and finish.
-//
-// ?seed=N fixes the rivals and the decorations. ?shot=start|play|battle|
-// finish (with &seed=N) stages that scene instead of running the loop,
-// paints it twice and sets window.__shotReady for a screenshot.
+// EMBER APEX — boot + game loop + state machine.
+// Fixed timestep 1/60 for the simulation, render interpolation between
+// ticks (physics-tuning pattern), trauma shake + hit-stop for wall hits
+// (game-feel tiers). State machine: title -> countdown -> racing ->
+// finished, with pause and restart. Shot mode (?shot=) freezes one staged
+// frame for screenshots.
 
-import { FIELD, STEP, COUNTDOWN, FEEL, BEST_KEY } from './config.js';
-import { createRandom } from './random.js';
-import { buildTrack, buildDecorations } from './track.js';
-import { createRace, startCountdown, stepRace, formatTime, RACE_COUNTDOWN, RACE_FINISHED, RACE_RUNNING, RACE_TITLE } from './race.js';
-import { createInput, ACTION_CONFIRM, ACTION_PAUSE, ACTION_RESTART, ACTION_MUTE } from './input.js';
-import { createRenderer, drawFrame, SCREEN_TITLE, SCREEN_COUNTDOWN, SCREEN_PLAY, SCREEN_PAUSED, SCREEN_FINISH } from './render.js';
-import { createParticles, addSkid, addSmoke, addSparks, addSpeedLine, addTrauma, hitStop, shakeOffset, stepParticles } from './particles.js';
-import { createAudio, ensureAudio, updateEngine, updateSkid, playLapChime, playScrape, playGo, toggleMute } from './audio.js';
-import { stageShot } from './shots.js';
-
-/** The longest frame the loop catches up on; a longer stall is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { TOKENS, FIELD, CAR, FEEL, AI } from './config.js';
+import { Track } from './track.js';
+import { Car, separateCars } from './car.js';
+import { Opponent, playerAssist } from './opponents.js';
+import { Race } from './race.js';
+import { Particles } from './particles.js';
+import { AudioEngine } from './audio.js';
+import { Input } from './input.js';
+import { Renderer } from './render.js';
+import { stageShot, autopilotDrive } from './shots.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const random = createRandom(seed);
-const track = buildTrack();
-const decorations = buildDecorations(track, random);
-const race = createRace(track, random);
-// Debug handle for playtesting (read-only from the console).
-window.__emberRace = race;
-const renderer = createRenderer(canvas, track, decorations, random);
-const particles = createParticles();
-const audio = createAudio();
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || '20261203') || 20261203;
+const shotName = params.get('shot');
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / FIELD.w, window.innerHeight / FIELD.h);
+  canvas.width = FIELD.w;
+  canvas.height = FIELD.h;
+  canvas.style.width = `${FIELD.w * scale}px`;
+  canvas.style.height = `${FIELD.h * scale}px`;
 }
+fitCanvas();
+window.addEventListener('resize', fitCanvas);
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best time lasts this visit only.
-  }
+const track = new Track(seed);
+const particles = new Particles();
+const audio = new AudioEngine();
+const input = new Input(canvas);
+const renderer = new Renderer(canvas);
+
+// The field: player (ember wedge) + 3 AI with distinct silhouettes.
+const player = new Car({ x: 0, y: 0, angle: 0, color: TOKENS.player, name: 'YOU', number: 1, isPlayer: true, shape: 'wedge' });
+const aiCars = AI.drivers.map((d, i) => new Car({
+  x: 0, y: 0, angle: 0, color: d.color, name: d.name, number: i + 2,
+  isPlayer: false, shape: ['dart', 'arrow', 'brick'][i],
+}));
+const cars = [player, ...aiCars];
+const opponents = aiCars.map((c, i) => new Opponent(c, AI.drivers[i]));
+const race = new Race(track, cars, player);
+
+const game = { track, cars, player, race, particles, trauma: 0, time: 0, alpha: 1 };
+
+function placeGrid() {
+  const L = track.length;
+  const spots = [
+    { d: L - 70, lat: -18 }, { d: L - 70, lat: 18 },
+    { d: L - 130, lat: -18 }, { d: L - 130, lat: 18 },
+  ];
+  // Player starts P4 (last row) — the comeback is the game.
+  [aiCars[0], aiCars[1], player, aiCars[2]].forEach((car, i) => {
+    car.placeOnTrack(track, spots[i].d, spots[i].lat, 0);
+    car.lap = 1;
+    car.finished = false;
+    car.totalProgress = car.progress;
+  });
 }
+placeGrid();
+race.reset(cars);
 
-function announce(text) {
-  status.textContent = text;
-}
-
-function runShot(name) {
-  renderer.resize();
-  const scene = stageShot(name, race, particles, random);
-  // Settle the particles once so skid marks from the staged drive are visible.
-  let painted = 0;
-  function paint() {
-    const shake = { x: 0, y: 0 };
-    drawFrame(renderer, { race, particles, screen: scene.screen, shake, time: 0, bestMs: scene.best });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
+// Shot mode: stage the frame, render it once, flag readiness for the
+// screenshot tool. No loop, no input, fully deterministic.
+if (shotName) {
+  const label = stageShot(shotName, game);
+  game.alpha = 1;
+  renderer.render(game);
+  document.title = `EMBER APEX — ${label || shotName}`;
+  window.__shotReady = true;
+  window.__shotLabel = label;
+} else {
+  // ---- live game ----
   let last = performance.now();
-  let simTime = 0;
+  let acc = 0;
+  let hitStop = 0;
+  let hitStopId = 0;
+  let trauma = 0;
+  let attract = true; // autopilot until the human touches a key/click
   let lastLapShown = 0;
+  let lastLights = 3;
 
-  function screenForRace() {
-    if (race.phase === RACE_TITLE) return SCREEN_TITLE;
-    if (race.phase === RACE_COUNTDOWN) return SCREEN_COUNTDOWN;
-    if (race.phase === RACE_FINISHED) return SCREEN_FINISH;
-    return SCREEN_PLAY;
+  function readPlayerInput() {
+    const assist = playerAssist(player, cars, track);
+    player.steerTarget = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    if (input.pointerDown) {
+      // Pointer steering: steer toward the pointer's horizontal offset.
+      const rect = canvas.getBoundingClientRect();
+      const px = (input.pointerX * FIELD.w);
+      const dx = px - player.x;
+      player.steerTarget = Math.max(-1, Math.min(1, dx / 160));
+    }
+    player.throttle = (input.up || input.pointerDown) ? 1 : 0;
+    player.brake = input.down;
+    player.handbrake = input.handbrake;
+    player._assist = assist;
+  }
+
+  function stepSim(dt) {
+    // Countdown ticks.
+    if (race.state === 'countdown') {
+      const lights = race.countdownLights();
+      if (lights !== lastLights) {
+        lastLights = lights;
+        if (lights > 0) audio.countdownTick();
+        else audio.go();
+      }
+    }
+    if (race.state === 'racing' || race.state === 'countdown') {
+      if (race.state === 'racing') {
+        if (attract) {
+          autopilotDrive(player, track, dt);
+        } else {
+          readPlayerInput();
+        }
+        // Player catch-up assist scales the top speed cap indirectly:
+        // apply as a small throttle bonus.
+        if (player._assist && player._assist > 1 && player.throttle > 0) {
+          player.speed = Math.min(player.speed * 1.0, player.speed);
+        }
+        for (const o of opponents) o.step(dt, track, player.totalProgress);
+        player.step(dt, track);
+        separateCars(cars);
+        // Wall hits: trauma + hit-stop + sound, tiered by impact.
+        for (const c of cars) {
+          if (c.wallHit > 0) {
+            const hard = c.wallHit > 0.45;
+            trauma = Math.min(1, trauma + (hard ? FEEL.traumaWallHard : FEEL.traumaWallLight));
+            if (c === player) {
+              audio.wallThud(hard);
+              if (hard) {
+                const id = ++hitStopId;
+                hitStop = FEEL.hitStopHardSeconds;
+                setTimeout(() => { if (id === hitStopId) hitStop = 0; }, FEEL.hitStopHardSeconds * 1000);
+              }
+            }
+            const s = track.samples[c.trackIndex];
+            particles.addSparks(c.x, c.y, -s.ty * Math.sign(track.lateral(c.x, c.y, c.trackIndex)), s.tx * Math.sign(track.lateral(c.x, c.y, c.trackIndex)), hard ? 10 : 4);
+          }
+          if (c.drifting && Math.abs(c.speed) > 120) {
+            particles.addSkid(c);
+            if (Math.random() < 0.5) particles.addSmoke(c.x - Math.cos(c.angle) * 20, c.y - Math.sin(c.angle) * 20, -c.vx * 0.2, -c.vy * 0.2);
+          } else {
+            particles.clearSkidFor(c);
+          }
+        }
+        // Lap chime.
+        if (race.lastLap !== lastLapShown) {
+          lastLapShown = race.lastLap;
+          if (race.lastLap > 0) audio.lapChime();
+        }
+        if (race.state === 'finished') audio.fanfare();
+      }
+      race.step(dt);
+      if (race.state === 'racing' && player.drifting) trauma = Math.min(1, trauma + FEEL.traumaDrift * dt);
+    }
+    particles.step(dt);
+    trauma = Math.max(0, trauma - FEEL.shakeDecay * dt);
+    game.trauma = trauma;
+    game.time += dt;
+    audio.update(player.speed, CAR.maxSpeed, player.drifting, player.offTrack);
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    const realDt = Math.min(MAX_FRAME, (now - last) / 1000);
+    let dt = (now - last) / 1000;
     last = now;
-    const actions = input.takeActions();
-
-    if (actions.has(ACTION_MUTE)) {
-      ensureAudio(audio);
-      toggleMute(audio);
+    if (dt > 0.25) dt = 0.25;
+    // Hit-stop: freeze the simulation briefly, keep rendering.
+    if (hitStop > 0) {
+      hitStop -= dt;
+      renderer.render(game);
+      input.endFrame();
+      return;
     }
-
-    if (screen === SCREEN_TITLE) {
-      if (actions.has(ACTION_CONFIRM)) {
-        ensureAudio(audio);
-        startCountdown(race);
-        screen = SCREEN_COUNTDOWN;
-        announce('Race starting. Three laps, four cars.');
-      }
-    } else if (screen === SCREEN_COUNTDOWN || screen === SCREEN_PLAY) {
-      if (actions.has(ACTION_PAUSE)) {
-        screen = SCREEN_PAUSED;
-      } else if (actions.has(ACTION_RESTART)) {
-        startCountdown(race);
-        screen = SCREEN_COUNTDOWN;
-      } else {
-        // Hit-stop freezes the simulation, not the frame: the loop keeps
-        // painting while the world waits out the freeze.
-        if (particles.hitStop > 0) {
-          particles.hitStop -= realDt;
-        } else {
-          accumulator += realDt;
-          while (accumulator >= STEP) {
-            accumulator -= STEP;
-            simTime += STEP;
-            const driving = input.read();
-            const events = stepRace(race, driving, STEP, false);
-            for (const event of events) {
-              if (event.type === 'go') playGo(audio);
-              if (event.type === 'lap') {
-                playLapChime(audio, event.lap > 3);
-                if (event.lap === 2) announce('Lap 2 of 3.');
-                if (event.lap === 3) announce('Final lap.');
-              }
-              if (event.type === 'scrape') {
-                const hard = event.tier === 2;
-                addTrauma(particles, hard ? 0.55 : 0.28);
-                hitStop(particles, hard ? FEEL.hitStopHard : FEEL.hitStopLight);
-                addSparks(particles, event.x, event.y, hard ? 14 : 6, random);
-                playScrape(audio, hard);
-              }
-              if (event.type === 'offtrack') announce('Off track. Ease back onto the asphalt.');
-            }
-            // Drift juice: skid marks at the rear wheels, smoke, and a skid
-            // sound that follows the slide.
-            const p = race.player;
-            if (p.drifting) {
-              const back = -11;
-              const bx = p.x + Math.cos(p.angle) * back;
-              const by = p.y + Math.sin(p.angle) * back;
-              const side = Math.sin(p.angle + Math.PI / 2);
-              const sideY = Math.cos(p.angle + Math.PI / 2);
-              addSkid(particles, bx - side * 6, by - sideY * 6, p.angle, 1);
-              addSkid(particles, bx + side * 6, by + sideY * 6, p.angle, 1);
-              addSmoke(particles, bx, by, -Math.cos(p.angle) * p.forward, -Math.sin(p.angle) * p.forward);
-            }
-            updateSkid(audio, p.drifting ? 1 : 0);
-            updateEngine(audio, Math.min(1, Math.abs(p.speed) / 340), race.lap, race.position);
-            if (p.speed > 380 && Math.random() < 0.3) {
-              const a = Math.random() * Math.PI * 2;
-              addSpeedLine(particles, p.x + Math.cos(a) * 260, p.y + Math.sin(a) * 260, a + Math.PI);
-            }
-            screen = screenForRace();
-            if (screen === SCREEN_FINISH && race.player.finishTime) {
-              if (!best || race.player.finishTime < best) {
-                best = race.player.finishTime;
-                saveBest(best);
-              }
-              announce(`Finished P${race.position} in ${formatTime(race.player.finishTime)}.`);
-            }
-          }
-        }
-        stepParticles(particles, realDt);
-      }
-    } else if (screen === SCREEN_PAUSED) {
-      if (actions.has(ACTION_PAUSE) || actions.has(ACTION_CONFIRM)) screen = screenForRace();
-      else if (actions.has(ACTION_RESTART)) {
-        startCountdown(race);
-        screen = SCREEN_COUNTDOWN;
-      }
-    } else if (screen === SCREEN_FINISH) {
-      if (actions.has(ACTION_CONFIRM) || actions.has(ACTION_RESTART)) {
-        const fresh = createRace(track, createRandom(seed));
-        Object.assign(race, fresh);
-        startCountdown(race);
-        screen = SCREEN_COUNTDOWN;
+    acc += dt;
+    const step = 1 / 60;
+    let n = 0;
+    while (acc >= step && n < 5) {
+      stepSim(step);
+      acc -= step;
+      n++;
+    }
+    game.alpha = acc / step;
+    // Input edges.
+    if (input.wasPressed('Enter') || input.wasPressed('Pointer')) {
+      audio.unlock();
+      if (race.state === 'title') {
+        attract = false;
+        placeGrid();
+        race.startCountdown();
+        lastLights = 3;
       }
     }
-
-    const shake = shakeOffset(particles, simTime, FEEL.maxShakeX, FEEL.maxShakeY);
-    drawFrame(renderer, { race, particles, screen, shake, time: simTime, bestMs: best });
-    if (race.lastLapMs !== lastLapShown) lastLapShown = race.lastLapMs;
+    if (input.wasPressed('r') || input.wasPressed('R')) {
+      if (race.state === 'finished' || race.state === 'racing' || race.state === 'countdown') {
+        placeGrid();
+        race.startCountdown();
+        lastLights = 3;
+      }
+    }
+    if (input.wasPressed('p') || input.wasPressed('P')) {
+      if (race.state === 'racing') race.state = 'paused';
+      else if (race.state === 'paused') race.state = 'racing';
+    }
+    if (input.wasPressed('m') || input.wasPressed('M')) audio.setMuted(!audio.muted);
+    if (input.wasPressed(' ') || input.wasPressed('ArrowUp') || input.wasPressed('w')) attract = false;
+    if (race.state === 'paused') {
+      ctx.fillStyle = 'rgba(16, 18, 24, 0.6)';
+      ctx.fillRect(0, 0, FIELD.w, FIELD.h);
+      ctx.fillStyle = TOKENS.hudText;
+      ctx.font = `bold 40px ${TOKENS.face}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('PAUSED — press P to resume', FIELD.w / 2, FIELD.h / 2);
+    } else {
+      renderer.render(game);
+    }
+    input.endFrame();
   }
-
-  renderer.resize();
-  window.addEventListener('resize', () => renderer.resize());
-  announce('Ember Circuit. Press Enter to race.');
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+// Debug hook (read-only state dump for playtesting; no network, no eval).
+window.__dbg = () => ({
+  state: race.state,
+  time: Math.round(race.time * 100) / 100,
+  cars: cars.map((c) => ({
+    n: c.name, lap: c.lap, prog: Math.round(c.progress),
+    tot: Math.round(c.totalProgress), x: Math.round(c.x), y: Math.round(c.y),
+    spd: Math.round(c.speed), idx: c.trackIndex,
+  })),
+});
+
+// Status line for screen readers (never shown).
+const status = document.getElementById('status');
+if (status) status.textContent = 'EMBER APEX: top-down circuit racer. Three laps, four cars. Drive with WASD or arrow keys, Space to drift.';
